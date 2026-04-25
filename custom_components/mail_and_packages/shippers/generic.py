@@ -27,7 +27,10 @@ from custom_components.mail_and_packages.const import (
     SENSOR_DATA,
 )
 from custom_components.mail_and_packages.utils.cache import EmailCache
-from custom_components.mail_and_packages.utils.email import find_text
+from custom_components.mail_and_packages.utils.email import (
+    find_text,
+    gather_bounded,
+)
 from custom_components.mail_and_packages.utils.imap import (
     email_fetch,
     email_fetch_headers,
@@ -339,45 +342,53 @@ class GenericShipper(Shipper):
         verified_ids = []
         expected_subjects_lower = [s.lower() for s in expected_subjects]
 
-        for eid in email_ids:
+        async def _fetch_header(eid):
             try:
                 if cache:
-                    header_data = (
-                        await cache.fetch(eid, "(BODY[HEADER.FIELDS (SUBJECT)])")
-                    )[1]
+                    res = await cache.fetch(eid, "(BODY[HEADER.FIELDS (SUBJECT)])")
                 else:
-                    header_data = (await email_fetch_headers(account, eid))[1]
-
-                subject_found = False
-                for part in header_data:
-                    if isinstance(part, (bytes, bytearray)):
-                        subject = self._decode_subject(part)
-                        if not subject:
-                            continue
-
-                        _LOGGER.debug(
-                            "Matched email for %s (ID %s): %s",
-                            sensor_type,
-                            eid.decode() if isinstance(eid, bytes) else eid,
-                            subject,
-                        )
-                        subject_lower = subject.lower()
-                        if any(
-                            expected in subject_lower
-                            for expected in expected_subjects_lower
-                        ):
-                            subject_found = True
-
-                if subject_found:
-                    verified_ids.append(eid)
-                else:
-                    _LOGGER.debug(
-                        "Email ID %s rejected for %s: Subject did not match any expected subjects.",
-                        eid.decode() if isinstance(eid, bytes) else eid,
-                        sensor_type,
-                    )
+                    res = await email_fetch_headers(account, eid)
+                return (eid, res[1] if res else [], None)
             except (OSError, AttributeError) as err:
+                return (eid, [], err)
+
+        results = await gather_bounded(
+            [_fetch_header(eid) for eid in email_ids],
+        )
+
+        for eid, header_data, err in results:
+            if err is not None:
                 _LOGGER.debug("Could not fetch subject for email %s: %s", eid, err)
+                continue
+
+            subject_found = False
+            for part in header_data:
+                if isinstance(part, (bytes, bytearray)):
+                    subject = self._decode_subject(part)
+                    if not subject:
+                        continue
+
+                    _LOGGER.debug(
+                        "Matched email for %s (ID %s): %s",
+                        sensor_type,
+                        eid.decode() if isinstance(eid, bytes) else eid,
+                        subject,
+                    )
+                    subject_lower = subject.lower()
+                    if any(
+                        expected in subject_lower
+                        for expected in expected_subjects_lower
+                    ):
+                        subject_found = True
+
+            if subject_found:
+                verified_ids.append(eid)
+            else:
+                _LOGGER.debug(
+                    "Email ID %s rejected for %s: Subject did not match any expected subjects.",
+                    eid.decode() if isinstance(eid, bytes) else eid,
+                    sensor_type,
+                )
 
         return verified_ids
 

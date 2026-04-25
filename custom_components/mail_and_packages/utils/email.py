@@ -23,6 +23,49 @@ _LOGGER = logging.getLogger(__name__)
 _BODY_SCAN_CONCURRENCY = 8
 
 
+async def gather_bounded(coros, concurrency: int = 8):
+    """asyncio.gather with bounded concurrency.
+
+    Wraps each awaitable so at most `concurrency` of them are in flight at
+    once. Order of returned results matches `coros`. Use this to parallelise
+    per-email FETCH loops in shippers without overwhelming the IMAP server.
+    """
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _bounded(coro):
+        async with sem:
+            return await coro
+
+    return await asyncio.gather(*(_bounded(c) for c in coros))
+
+
+async def parallel_fetch_rfc822(
+    account,
+    ids,
+    cache: EmailCache | None = None,
+    concurrency: int = 8,
+):
+    """Fetch RFC822 of each id in parallel; return list of (id, msg_parts).
+
+    Order matches `ids`. On failure for an individual id, msg_parts is the
+    empty list (callers iterate `for response_part in msg_parts`, so empty
+    is a safe no-op). Uses BODY[] under the hood for iCloud automatically
+    via email_fetch / cache.fetch.
+    """
+    async def _one(eid):
+        try:
+            if cache:
+                res = await cache.fetch(eid, "(RFC822)")
+            else:
+                res = await email_fetch(account, eid, "(RFC822)")
+            return (eid, res[1] if res else [])
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Parallel fetch for %s failed: %s", eid, err)
+            return (eid, [])
+
+    return await gather_bounded([_one(i) for i in ids], concurrency)
+
+
 def validate_email_address(email_address: str) -> bool:
     """Validate the format of an email address.
 

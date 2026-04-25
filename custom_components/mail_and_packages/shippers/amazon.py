@@ -60,6 +60,10 @@ from custom_components.mail_and_packages.utils.image import (
     random_filename,
     resize_images,
 )
+from custom_components.mail_and_packages.utils.email import (
+    gather_bounded,
+    parallel_fetch_rfc822,
+)
 from custom_components.mail_and_packages.utils.imap import (
     email_fetch,
     email_search,
@@ -176,8 +180,12 @@ class AmazonShipper(Shipper):
             "order_pattern": order_pattern,
         }
 
-        for email_id in unique_emails:
-            await self._process_amazon_email(account, email_id, context, cache)
+        await gather_bounded(
+            [
+                self._process_amazon_email(account, eid, context, cache)
+                for eid in unique_emails
+            ],
+        )
 
         final_count = self._calculate_final_count(context)
 
@@ -321,9 +329,12 @@ class AmazonShipper(Shipper):
             subjects,
         )
         if server_response == "OK" and data[0]:
-            for email_id in data[0].split():
-                count += 1
-                urls = await get_amazon_image_urls(email_id, account, cache)
+            email_ids = data[0].split()
+            count = len(email_ids)
+            url_lists = await gather_bounded(
+                [get_amazon_image_urls(eid, account, cache) for eid in email_ids],
+            )
+            for urls in url_lists:
                 for url in urls:
                     if url not in all_image_urls:
                         all_image_urls.append(url)
@@ -433,14 +444,15 @@ class AmazonShipper(Shipper):
                 search_subject,
             )
             if server_response == "OK" and data[0] is not None:
+                new_ids = []
                 for num in data[0].split():
                     if num in processed_ids:
                         continue
                     processed_ids.append(num)
-                    if cache:
-                        msg_parts = (await cache.fetch(num, "(RFC822)"))[1]
-                    else:
-                        msg_parts = (await email_fetch(account, num, "(RFC822)"))[1]
+                    new_ids.append(num)
+                for _num, msg_parts in await parallel_fetch_rfc822(
+                    account, new_ids, cache
+                ):
                     for response_part in msg_parts:
                         if isinstance(response_part, (bytes, bytearray)):
                             msg = email.message_from_bytes(response_part)
@@ -474,11 +486,8 @@ class AmazonShipper(Shipper):
             AMAZON_OTP_SUBJECT,
         )
         if server_response == "OK" and data[0] is not None:
-            for num in data[0].split():
-                if cache:
-                    msg_parts = (await cache.fetch(num, "(RFC822)"))[1]
-                else:
-                    msg_parts = (await email_fetch(account, num, "(RFC822)"))[1]
+            ids = data[0].split()
+            for _num, msg_parts in await parallel_fetch_rfc822(account, ids, cache):
                 for response_part in msg_parts:
                     if isinstance(response_part, (bytes, bytearray)):
                         msg = email.message_from_bytes(response_part)
@@ -509,11 +518,8 @@ class AmazonShipper(Shipper):
         )
         if server_response == "OK" and data[0] is not None:
             order_pattern = re.compile(r"[0-9]{3}-[0-9]{7}-[0-9]{7}")
-            for num in data[0].split():
-                if cache:
-                    msg_parts = (await cache.fetch(num, "(RFC822)"))[1]
-                else:
-                    msg_parts = (await email_fetch(account, num, "(RFC822)"))[1]
+            ids = data[0].split()
+            for _num, msg_parts in await parallel_fetch_rfc822(account, ids, cache):
                 for response_part in msg_parts:
                     if isinstance(response_part, (bytes, bytearray)):
                         msg = email.message_from_bytes(response_part)
