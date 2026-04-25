@@ -13,6 +13,10 @@ _LOGGER = logging.getLogger(__name__)
 
 ICLOUD_HOST = "imap.mail.me.com"
 PER_FETCH_TIMEOUT = 10  # seconds — bound a single FETCH so one stuck UID can't sink the update
+HELLO_TIMEOUT = 15  # IMAP server greeting
+LOGIN_TIMEOUT = 20  # AUTHENTICATE/LOGIN round-trip
+LIST_TIMEOUT = 15  # LIST command
+SELECT_TIMEOUT = 15  # SELECT command
 
 
 async def _fetch_with_timeout(account: IMAP4_SSL, num_str: str, parts: str) -> tuple:
@@ -57,18 +61,48 @@ async def login(
         account = IMAP4_SSL(host=host, port=port, ssl_context=ssl_context)
     else:
         account = IMAP4(host=host, port=port)
+    _LOGGER.warning("IMAP: connect requested host=%s port=%s ssl=%s", host, port, security)
 
-    await account.wait_hello_from_server()
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(
+            account.wait_hello_from_server(), timeout=HELLO_TIMEOUT
+        )
+    except asyncio.TimeoutError as err:
+        _LOGGER.error(
+            "IMAP: server greeting (HELLO) from %s did not arrive within %ss",
+            host, HELLO_TIMEOUT,
+        )
+        raise InvalidAuth from err
+    _LOGGER.warning(
+        "IMAP: HELLO received from %s in %d ms (state=%s)",
+        host, int((time.monotonic() - started) * 1000), account.protocol.state,
+    )
 
     if account.protocol.state == NONAUTH:
+        login_started = time.monotonic()
         try:
             if oauth_token:
-                await account.xoauth2(user, oauth_token)
+                await asyncio.wait_for(
+                    account.xoauth2(user, oauth_token), timeout=LOGIN_TIMEOUT
+                )
             else:
-                await account.login(user, pwd)
+                await asyncio.wait_for(
+                    account.login(user, pwd), timeout=LOGIN_TIMEOUT
+                )
+        except asyncio.TimeoutError as err:
+            _LOGGER.error(
+                "IMAP: LOGIN to %s did not complete within %ss (likely auth-rate-limit or invalid credentials)",
+                host, LOGIN_TIMEOUT,
+            )
+            raise InvalidAuth from err
         except (AioImapException, OSError) as err:
             _LOGGER.error("Error logging in to IMAP Server: %s", err)
             raise InvalidAuth from err
+        _LOGGER.warning(
+            "IMAP: LOGIN to %s OK in %d ms (state=%s)",
+            host, int((time.monotonic() - login_started) * 1000), account.protocol.state,
+        )
 
     if account.protocol.state not in {AUTH, SELECTED}:
         _LOGGER.error("Error logging in to IMAP Server")
@@ -78,23 +112,45 @@ async def login(
 
 async def selectfolder(account: IMAP4_SSL, folder: str) -> bool:
     """Select folder inside the mailbox asynchronously."""
+    _LOGGER.warning("IMAP: selectfolder requested folder=%r host=%s", folder, account.host)
     # iCloud's LIST against "INBOX" with "*" enumerates the entire mailbox
     # tree and is unnecessary just to SELECT a known folder. account.select()
     # itself returns NO for missing folders, so the LIST is redundant.
     if account.host != ICLOUD_HOST:
+        list_started = time.monotonic()
         try:
-            await account.list(folder, "*")
+            await asyncio.wait_for(account.list(folder, "*"), timeout=LIST_TIMEOUT)
+        except asyncio.TimeoutError:
+            _LOGGER.error(
+                "IMAP: LIST %s did not complete within %ss", folder, LIST_TIMEOUT
+            )
+            return False
         except (AioImapException, OSError) as err:
             _LOGGER.error("Error listing folder %s: %s", folder, err)
             return False
+        _LOGGER.warning(
+            "IMAP: LIST %s OK in %d ms",
+            folder, int((time.monotonic() - list_started) * 1000),
+        )
 
+    select_started = time.monotonic()
     try:
-        await account.select(folder)
+        res = await asyncio.wait_for(account.select(folder), timeout=SELECT_TIMEOUT)
+    except asyncio.TimeoutError:
+        _LOGGER.error(
+            "IMAP: SELECT %s did not complete within %ss", folder, SELECT_TIMEOUT
+        )
+        return False
     except (AioImapException, OSError) as err:
         _LOGGER.error("Error selecting folder %s: %s", folder, err)
         return False
-    else:
-        return True
+    _LOGGER.warning(
+        "IMAP: SELECT %s -> %s in %d ms",
+        folder,
+        getattr(res, "result", res),
+        int((time.monotonic() - select_started) * 1000),
+    )
+    return True
 
 
 def build_search(address: list, date: str, subject: str | list[str] = "") -> tuple:
@@ -185,7 +241,7 @@ async def email_search(
             return ("BAD", str(err))
         else:
             count = len(res.lines[0].split()) if res.lines and res.lines[0] else 0
-            _LOGGER.info(
+            _LOGGER.warning(
                 "IMAP SEARCH completed in %d ms, %d match(es)",
                 int((time.monotonic() - started) * 1000),
                 count,
@@ -207,7 +263,7 @@ async def email_search(
 
     # Deduplicate and return in same format as individual search
     unique_ids = list(dict.fromkeys(all_matched_ids))
-    _LOGGER.info(
+    _LOGGER.warning(
         "IMAP SEARCH (batched %d subjects) completed in %d ms, %d unique match(es)",
         len(subject),
         int((time.monotonic() - started) * 1000),

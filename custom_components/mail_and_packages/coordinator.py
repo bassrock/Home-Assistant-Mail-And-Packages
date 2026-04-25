@@ -155,7 +155,7 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
         # Connect to IMAP (login + selectfolder timing happens inside)
         connect_started = time.monotonic()
         account = await self._get_imap_connection(config)
-        _LOGGER.info(
+        _LOGGER.warning(
             "IMAP connect+select completed in %d ms (host=%s)",
             int((time.monotonic() - connect_started) * 1000),
             config.get(CONF_HOST),
@@ -167,7 +167,7 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
             # Process logic
             shippers_started = time.monotonic()
             shipper_data = await self._update_shippers(account, config, today, cache)
-            _LOGGER.info(
+            _LOGGER.warning(
                 "All shippers processed in %d ms",
                 int((time.monotonic() - shippers_started) * 1000),
             )
@@ -177,7 +177,7 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
             self._aggregate_package_counts(data)
         finally:
             await logout(account)
-            _LOGGER.info(
+            _LOGGER.warning(
                 "process_emails total wall-clock: %d ms",
                 int((time.monotonic() - overall_started) * 1000),
             )
@@ -281,7 +281,7 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
                 )
                 if isinstance(results, dict):
                     data.update(results)
-                _LOGGER.info(
+                _LOGGER.warning(
                     "Shipper %s processed %d sensor(s) in %d ms",
                     shipper_name,
                     len(sensors),

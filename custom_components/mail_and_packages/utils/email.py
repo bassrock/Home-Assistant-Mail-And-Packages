@@ -182,7 +182,7 @@ async def find_text(
     else:
         count = sum(matches for matches, _value in results)
 
-    _LOGGER.info(
+    _LOGGER.warning(
         "find_text: scanned %d emails in %d ms for %s, count=%d",
         len(mail_list),
         elapsed_ms,
