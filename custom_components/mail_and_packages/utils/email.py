@@ -1,8 +1,10 @@
 """Email parsing and validation utilities for Mail and Packages."""
 
+import asyncio
 import email
 import logging
 import re
+import time
 from typing import Any
 
 from aioimaplib import IMAP4_SSL
@@ -14,6 +16,11 @@ from custom_components.mail_and_packages.utils.cache import EmailCache
 from .imap import email_fetch
 
 _LOGGER = logging.getLogger(__name__)
+
+# Cap on concurrent FETCHes during a body scan. Most IMAP servers (Gmail,
+# Yahoo, Proton, iCloud) tolerate this comfortably; larger values risk
+# rate-limiting on iCloud.
+_BODY_SCAN_CONCURRENCY = 8
 
 
 def validate_email_address(email_address: str) -> bool:
@@ -139,25 +146,47 @@ async def find_text(
     body_count: bool,
     cache: EmailCache | None = None,
 ) -> int:
-    """Filter for specific words in email."""
+    """Filter for specific words in email.
+
+    Scans every email ID in `sdata[0]` in parallel (bounded by
+    `_BODY_SCAN_CONCURRENCY`) and aggregates either occurrence counts
+    (body_count=False) or last-extracted value (body_count=True) — same
+    semantics as the previous sequential implementation.
+    """
     _LOGGER.debug("Searching for (%s) in (%s) emails", search_terms, len(sdata))
     mail_list = sdata[0].split()
-    count = 0
+    if not mail_list:
+        return 0
 
     # Pre-compile regex patterns once
     patterns = [re.compile(rf"{term}") for term in search_terms]
 
-    for i in mail_list:
-        matches, value = await _scan_email_for_text(
-            account, i, patterns, body_count, cache
-        )
+    sem = asyncio.Semaphore(_BODY_SCAN_CONCURRENCY)
 
-        if body_count:
-            # If extracting a value, "last found value wins" (updates count)
+    async def _scan_bounded(eid):
+        async with sem:
+            return await _scan_email_for_text(
+                account, eid, patterns, body_count, cache
+            )
+
+    started = time.monotonic()
+    results = await asyncio.gather(*(_scan_bounded(eid) for eid in mail_list))
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    if body_count:
+        # last-found-value wins; preserve original "last in mail_list" order
+        count = 0
+        for _matches, value in results:
             if value is not None:
                 count = value
-        else:
-            # If counting occurrences, accumulate
-            count += matches
+    else:
+        count = sum(matches for matches, _value in results)
 
+    _LOGGER.info(
+        "find_text: scanned %d emails in %d ms for %s, count=%d",
+        len(mail_list),
+        elapsed_ms,
+        search_terms,
+        count,
+    )
     return count

@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -145,24 +146,41 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def process_emails(self, hass: HomeAssistant, config: dict) -> dict:
         """Process emails and update sensors."""
+        overall_started = time.monotonic()
+
         # Initialize defaults and image paths
         data = self._initialize_data()
         config = await self._setup_image_config(hass, config)
 
-        # Connect to IMAP
+        # Connect to IMAP (login + selectfolder timing happens inside)
+        connect_started = time.monotonic()
         account = await self._get_imap_connection(config)
+        _LOGGER.info(
+            "IMAP connect+select completed in %d ms (host=%s)",
+            int((time.monotonic() - connect_started) * 1000),
+            config.get(CONF_HOST),
+        )
         try:
             cache = EmailCache(account)
             today = datetime.datetime.now().strftime("%d-%b-%Y")
 
             # Process logic
+            shippers_started = time.monotonic()
             shipper_data = await self._update_shippers(account, config, today, cache)
+            _LOGGER.info(
+                "All shippers processed in %d ms",
+                int((time.monotonic() - shippers_started) * 1000),
+            )
             data.update(shipper_data)
 
             # Aggregate global transit and delivered sensors
             self._aggregate_package_counts(data)
         finally:
             await logout(account)
+            _LOGGER.info(
+                "process_emails total wall-clock: %d ms",
+                int((time.monotonic() - overall_started) * 1000),
+            )
 
         # Post-process external images
         if config.get(CONF_ALLOW_EXTERNAL):
@@ -256,14 +274,26 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
             shipper_instance = shipper_group[0][0]
             sensors = [s[1] for s in shipper_group]
 
+            shipper_started = time.monotonic()
             try:
                 results = await shipper_instance.process_batch(
                     account, today, sensors, cache
                 )
                 if isinstance(results, dict):
                     data.update(results)
+                _LOGGER.info(
+                    "Shipper %s processed %d sensor(s) in %d ms",
+                    shipper_name,
+                    len(sensors),
+                    int((time.monotonic() - shipper_started) * 1000),
+                )
             except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Error processing shipper %s: %s", shipper_name, err)
+                _LOGGER.error(
+                    "Error processing shipper %s after %d ms: %s",
+                    shipper_name,
+                    int((time.monotonic() - shipper_started) * 1000),
+                    err,
+                )
 
         return data
 

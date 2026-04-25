@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 
 from aioimaplib import AUTH, IMAP4, IMAP4_SSL, NONAUTH, SELECTED, AioImapException
 from homeassistant.core import HomeAssistant
@@ -9,6 +10,22 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import ssl
 
 _LOGGER = logging.getLogger(__name__)
+
+ICLOUD_HOST = "imap.mail.me.com"
+PER_FETCH_TIMEOUT = 10  # seconds — bound a single FETCH so one stuck UID can't sink the update
+
+
+async def _fetch_with_timeout(account: IMAP4_SSL, num_str: str, parts: str) -> tuple:
+    """Run a single account.fetch() under a hard wall-clock cap."""
+    try:
+        return await asyncio.wait_for(
+            account.fetch(num_str, parts), timeout=PER_FETCH_TIMEOUT
+        )
+    except asyncio.TimeoutError as err:
+        _LOGGER.warning(
+            "FETCH for %s timed out after %ss", num_str, PER_FETCH_TIMEOUT
+        )
+        raise AioImapException(f"FETCH timeout after {PER_FETCH_TIMEOUT}s") from err
 
 
 class InvalidAuth(HomeAssistantError):
@@ -61,11 +78,15 @@ async def login(
 
 async def selectfolder(account: IMAP4_SSL, folder: str) -> bool:
     """Select folder inside the mailbox asynchronously."""
-    try:
-        await account.list(folder, "*")
-    except (AioImapException, OSError) as err:
-        _LOGGER.error("Error listing folder %s: %s", folder, err)
-        return False
+    # iCloud's LIST against "INBOX" with "*" enumerates the entire mailbox
+    # tree and is unnecessary just to SELECT a known folder. account.select()
+    # itself returns NO for missing folders, so the LIST is redundant.
+    if account.host != ICLOUD_HOST:
+        try:
+            await account.list(folder, "*")
+        except (AioImapException, OSError) as err:
+            _LOGGER.error("Error listing folder %s: %s", folder, err)
+            return False
 
     try:
         await account.select(folder)
@@ -156,16 +177,24 @@ async def email_search(
     """
     if not isinstance(subject, list) or len(subject) <= 10:
         _unused, search = build_search(address, date, subject)
+        started = time.monotonic()
         try:
             res = await account.search(search, charset=None)
         except (AioImapException, OSError) as err:
             _LOGGER.error("Error searching emails: %s", err)
             return ("BAD", str(err))
         else:
+            count = len(res.lines[0].split()) if res.lines and res.lines[0] else 0
+            _LOGGER.info(
+                "IMAP SEARCH completed in %d ms, %d match(es)",
+                int((time.monotonic() - started) * 1000),
+                count,
+            )
             return (res.result, res.lines)
 
     # Batch subjects in groups of 10
     all_matched_ids = []
+    started = time.monotonic()
     for i in range(0, len(subject), 10):
         batch = subject[i : i + 10]
         _unused, search = build_search(address, date, batch)
@@ -178,18 +207,24 @@ async def email_search(
 
     # Deduplicate and return in same format as individual search
     unique_ids = list(dict.fromkeys(all_matched_ids))
+    _LOGGER.info(
+        "IMAP SEARCH (batched %d subjects) completed in %d ms, %d unique match(es)",
+        len(subject),
+        int((time.monotonic() - started) * 1000),
+        len(unique_ids),
+    )
     return ("OK", [b" ".join(unique_ids)])
 
 
 async def email_fetch(account: IMAP4_SSL, num, parts: str = "(RFC822)") -> tuple:
     """Download specified email for parsing asynchronously."""
-    if account.host == "imap.mail.me.com":
+    if account.host == ICLOUD_HOST:
         parts = "BODY[]"
 
     num_str = num.decode() if isinstance(num, bytes) else str(num)
 
     try:
-        res = await account.fetch(num_str, parts)
+        res = await _fetch_with_timeout(account, num_str, parts)
     except (AioImapException, OSError) as err:
         _LOGGER.error("Error fetching email %s: %s", num_str, err)
         return ("BAD", str(err))
@@ -202,7 +237,9 @@ async def email_fetch_headers(account: IMAP4_SSL, num) -> tuple:
     num_str = num.decode() if isinstance(num, bytes) else str(num)
 
     try:
-        res = await account.fetch(num_str, "(BODY[HEADER.FIELDS (SUBJECT)])")
+        res = await _fetch_with_timeout(
+            account, num_str, "(BODY[HEADER.FIELDS (SUBJECT)])"
+        )
     except (AioImapException, OSError) as err:
         _LOGGER.error("Error fetching email headers %s: %s", num_str, err)
         return ("BAD", str(err))
@@ -212,13 +249,13 @@ async def email_fetch_headers(account: IMAP4_SSL, num) -> tuple:
 
 async def email_fetch_text(account: IMAP4_SSL, num, parts: str = "(BODY[1])") -> tuple:
     """Download the specific part of the email body asynchronously."""
-    if account.host == "imap.mail.me.com":
+    if account.host == ICLOUD_HOST:
         parts = "BODY[]"
 
     num_str = num.decode() if isinstance(num, bytes) else str(num)
 
     try:
-        res = await account.fetch(num_str, parts)
+        res = await _fetch_with_timeout(account, num_str, parts)
     except (AioImapException, OSError) as err:
         _LOGGER.error("Error fetching email text %s: %s", num_str, err)
         return ("BAD", str(err))
@@ -233,14 +270,27 @@ async def email_fetch_batch(
     if not nums:
         return ("OK", [])
 
-    if account.host == "imap.mail.me.com":
+    if account.host == ICLOUD_HOST:
         parts = "BODY[]"
 
     num_strs = [num.decode() if isinstance(num, bytes) else str(num) for num in nums]
     num_list_str = ",".join(num_strs)
 
+    # Batch fetches scale with N; use per-message budget × N as the cap so a
+    # large batch isn't unfairly killed by the per-fetch ceiling.
+    batch_timeout = max(PER_FETCH_TIMEOUT, PER_FETCH_TIMEOUT * len(num_strs) // 4)
+
     try:
-        res = await account.fetch(num_list_str, parts)
+        res = await asyncio.wait_for(
+            account.fetch(num_list_str, parts), timeout=batch_timeout
+        )
+    except asyncio.TimeoutError as err:
+        _LOGGER.warning(
+            "Batch FETCH for %d UIDs timed out after %ss",
+            len(num_strs),
+            batch_timeout,
+        )
+        return ("BAD", f"batch FETCH timeout after {batch_timeout}s")
     except (AioImapException, OSError) as err:
         _LOGGER.error("Error fetching emails batch %s: %s", num_list_str, err)
         return ("BAD", str(err))
