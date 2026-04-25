@@ -73,6 +73,18 @@ class MailDataUpdateCoordinator(DataUpdateCoordinator):
         self.interval = timedelta(minutes=config.get(CONF_SCAN_INTERVAL))
         self.name = f"Mail and Packages ({config.get(CONF_HOST)})"
         self.timeout = config.get(CONF_IMAP_TIMEOUT)
+        # iCloud's IMAP SEARCH is observably 1–8 s per call and the integration
+        # issues ~6 of them per coordinator update; the standard 60 s default
+        # times out by a hair. Raise the floor when we know we're talking to
+        # imap.mail.me.com so the user doesn't have to remove + re-add the
+        # entry just to bump it.
+        if config.get(CONF_HOST) == "imap.mail.me.com" and self.timeout < 180:
+            _LOGGER.warning(
+                "Mail and Packages: raising coordinator timeout from %ss to 180s "
+                "for iCloud (imap.mail.me.com); SEARCH is slow on this host",
+                self.timeout,
+            )
+            self.timeout = 180
         self.config = config
         self.config_entry = config_entry
         self.hass = hass
